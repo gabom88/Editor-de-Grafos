@@ -1,0 +1,1589 @@
+<!--
+================================================================================
+  EDITOR DE GRAFOS  ·  v13
+================================================================================
+  Aplicación web de una sola página (no requiere servidor ni dependencias)
+  para dibujar grafos sobre una malla y exportarlos a:
+    · LaTeX/TikZ  (código listo para pegar en un documento)
+    · JSON        (formato de intercambio, con autodetección de formato al
+                   importar: nativo del editor  o  el de la app "Planar")
+    · PNG         (imagen rasterizada del lienzo)
+
+  Características principales:
+    · Vértices (normal / punteado / solo-texto) con color y etiqueta.
+    · Aristas (recta, punteada, curva manual, curva planar automática) y un
+      modo de "arrastre" para curvar una arista existente.
+    · Teclado matemático flotante (Ω) que inserta símbolos Unicode y los
+      traduce a su comando LaTeX al exportar.
+    · Historial Undo/Redo y atajos de teclado (1–8, 0, Ctrl+Z / Ctrl+Y).
+
+  Todo el código (HTML + CSS + JavaScript) vive en este único archivo.
+--------------------------------------------------------------------------------
+  PolyForm Noncommercial License 1.0.0
+  Copyright (c) 2026 Gabriel Barradas
+  https://polyformproject.org/licenses/noncommercial/1.0.0
+  Para contacto: GitHub
+  Versión actualizada al 16 de Junio del 2026
+================================================================================
+-->
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Editor de Grafos - LaTeX export, JSON and PNG v10</title>
+  <style>
+    /* ========================================================================
+       HOJA DE ESTILOS
+       ------------------------------------------------------------------------
+       Organización visual de la app:
+         .container  → tarjeta blanca central que contiene todo.
+         .sidebar    → columna izquierda con los controles (320px).
+         .canvas-container / #canvas → área derecha donde se dibuja el grafo.
+         #mathPopup  → teclado matemático flotante (posicionado con position:fixed).
+       Los colores base usan un degradado morado/azul (#667eea → #764ba2).
+       ======================================================================== */
+
+    /* Reset universal: elimina márgenes/relleno por defecto y hace que el
+       padding y el borde se incluyan dentro del width/height (box-sizing). */
+    *{box-sizing:border-box;margin:0;padding:0}
+    /* Fondo de página con degradado; centra la tarjeta vertical y horizontalmente. */
+    body{
+      font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;
+      background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);
+      min-height:100vh;display:flex;justify-content:center;align-items:center;padding:20px
+    }
+    /* Tarjeta principal: layout flex en fila (sidebar | lienzo), ocupa 90% del alto. */
+    .container{
+      background:#fff;border-radius:20px;box-shadow:0 20px 60px rgba(0,0,0,.3);
+      width:100%;max-width:1400px;height:90vh;display:flex;overflow:hidden
+    }
+    .sidebar{
+      width:320px;background:#f8f9fa;padding:30px;border-right:1px solid #e0e0e0;
+      display:flex;flex-direction:column;gap:25px;overflow-y:auto;overflow-x:hidden
+    }
+    /* --- Bloques de la barra lateral: cada .section es una "tarjeta" de controles --- */
+    .section{background:#fff;padding:20px;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,.08)}
+    .section-title{font-size:14px;font-weight:600;color:#666;margin-bottom:15px;text-transform:uppercase;letter-spacing:.5px}
+    .controls{display:flex;flex-direction:column;gap:12px}
+    .control-group{display:flex;align-items:center;gap:10px}
+    label{font-size:14px;color:#555;min-width:80px}
+    input[type=number]{flex:1;padding:8px 12px;border:2px solid #e0e0e0;border-radius:8px;font-size:14px;transition:all .3s}
+    input[type=number]:focus{outline:none;border-color:#667eea;box-shadow:0 0 0 3px rgba(102,126,234,.1)}
+    /* --- Botones: estilos por tipo (vértice azul, arista morada, borrar rojo,
+       procesar con degradado). .active marca la herramienta seleccionada. --- */
+    .btn-group{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    .btn{padding:15px;border:none;border-radius:10px;font-size:16px;font-weight:500;cursor:pointer;transition:all .3s;text-align:center;width:100%;box-sizing:border-box}
+    .btn-vertex{background:#e3f2fd;color:#1976d2}
+    .btn-vertex:hover{background:#bbdefb;transform:translateY(-2px);box-shadow:0 4px 12px rgba(25,118,210,.2)}
+    .btn-edge{background:#f3e5f5;color:#7b1fa2}
+    .btn-edge:hover{background:#e1bee7;transform:translateY(-2px);box-shadow:0 4px 12px rgba(123,31,162,.2)}
+    .btn-delete{background:#ffebee;color:#c62828;margin-top:10px}
+    .btn-delete:hover{background:#ffcdd2;transform:translateY(-2px);box-shadow:0 4px 12px rgba(198,40,40,.2)}
+    .btn-process{background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);color:#fff}
+    .btn-process:hover{transform:translateY(-2px);box-shadow:0 6px 20px rgba(102,126,234,.4)}
+    .btn.active{transform:scale(.95);box-shadow:inset 0 2px 4px rgba(0,0,0,.1)}
+    .tool-btn.active{background:#ffeb3b !important;color:#000 !important}
+    /* --- Área de dibujo: el contenedor permite scroll; el <canvas> es la
+       superficie real donde JavaScript pinta la malla, vértices y aristas. --- */
+    .canvas-container{flex:1;position:relative;overflow:auto;background:#fafafa}
+    #canvas{background:#fff;cursor:crosshair;display:block}
+    .coordinates{
+      position:absolute;top:10px;left:10px;background:rgba(0,0,0,.7);color:#fff;
+      padding:8px 12px;border-radius:8px;font-size:13px;font-family:monospace;pointer-events:none;z-index:10
+    }
+    /* Caja de texto (solo lectura) donde se vuelca el código LaTeX generado. */
+    #latexOutput{
+      width:100%;height:200px;padding:12px;border:2px solid #e0e0e0;border-radius:10px;
+      font-family:'Courier New',monospace;font-size:12px;resize:vertical;background:#f8f9fa
+    }
+    #latexOutput:focus{outline:none;border-color:#667eea;background:#fff}
+    @keyframes pulse{0%{transform:scale(1)}50%{transform:scale(1.03)}100%{transform:scale(1)}}
+    .pulse{animation:pulse .25s ease-in-out}
+    /* --- Paleta de colores: cuadritos (swatches) clicables; .selected marca el activo. --- */
+    .color-palette{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+    .color-swatch{
+      width:24px;height:24px;border-radius:6px;border:2px solid #ccc;cursor:pointer;
+      box-sizing:border-box;transition:transform .2s,box-shadow .2s,border-color .2s
+    }
+    .color-swatch:hover{transform:translateY(-1px);box-shadow:0 2px 6px rgba(0,0,0,.25)}
+    .color-swatch.selected{border-color:#000;box-shadow:0 0 0 2px rgba(0,0,0,.3)}
+
+    /* ── ÁREA DE ETIQUETA ── */
+    .label-row{display:flex;align-items:center;gap:6px}
+    #vertexLabel{
+      flex:1;padding:8px 12px;border:2px solid #e0e0e0;border-radius:8px;
+      font-size:16px;transition:all .3s;min-width:0
+    }
+    #vertexLabel:focus{outline:none;border-color:#5c6bc0;box-shadow:0 0 0 3px rgba(92,107,192,.15)}
+
+    /* Botón Ω */
+    .btn-omega{
+      flex:0 0 auto;width:36px;height:36px;border:2px solid #c5cae9;border-radius:8px;
+      background:linear-gradient(135deg,#e8eaf6,#fff);color:#3949ab;
+      font-size:18px;font-weight:bold;cursor:pointer;
+      display:flex;align-items:center;justify-content:center;
+      transition:all .2s;
+    }
+    .btn-omega:hover{background:linear-gradient(135deg,#3949ab,#5c6bc0);color:#fff;border-color:#3949ab;box-shadow:0 3px 10px rgba(57,73,171,.4);transform:translateY(-1px)}
+    .btn-omega.open{background:linear-gradient(135deg,#3949ab,#5c6bc0);color:#fff;border-color:#3949ab}
+
+    /* Botón limpiar */
+    .btn-clear{
+      flex:0 0 auto;width:30px;height:30px;border:none;border-radius:6px;
+      background:#ffebee;color:#c62828;font-size:14px;cursor:pointer;
+      display:flex;align-items:center;justify-content:center;transition:all .2s
+    }
+    .btn-clear:hover{background:#ffcdd2;transform:scale(1.1)}
+
+    /* Preview compacto */
+    .label-preview-bar{
+      display:flex;align-items:center;gap:8px;margin-top:6px;
+      padding:5px 10px;background:#f0f4ff;border-radius:8px;border:1.5px solid #c5cae9;min-height:30px
+    }
+    .prev-sym{font-size:15px;color:#1a237e;font-weight:bold;min-width:16px;text-align:center}
+    .prev-arrow{font-size:11px;color:#9fa8da}
+    .prev-latex{font-size:11px;color:#5c6bc0;font-family:'Courier New',monospace;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+    /* ── POPUP FLOTANTE ── */
+    #mathPopup{
+      position:fixed;z-index:9999;
+      background:#fff;
+      border-radius:16px;
+      box-shadow:0 8px 40px rgba(57,73,171,.25),0 2px 8px rgba(0,0,0,.12);
+      border:2px solid #c5cae9;
+      width:370px;
+      overflow:hidden;
+      display:none;
+      flex-direction:column;
+    }
+    #mathPopup.visible{display:flex;animation:popIn .15s ease-out}
+    @keyframes popIn{from{opacity:0;transform:scale(.93) translateY(10px)}to{opacity:1;transform:scale(1) translateY(0)}}
+
+    /* Header */
+    .popup-header{
+      display:flex;align-items:center;justify-content:space-between;
+      padding:11px 14px 0;cursor:move;user-select:none
+    }
+    .popup-title{font-size:13px;font-weight:700;color:#3949ab;letter-spacing:.3px}
+    .popup-close{
+      width:24px;height:24px;border:none;border-radius:6px;background:#ffebee;
+      color:#c62828;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background .2s
+    }
+    .popup-close:hover{background:#ffcdd2}
+
+    /* Barra de búsqueda */
+    .popup-search{padding:8px 10px 4px}
+    .popup-search input{
+      width:100%;padding:6px 10px;border:1.5px solid #c5cae9;border-radius:8px;
+      font-size:13px;outline:none;transition:border-color .2s;background:#f8f9fa
+    }
+    .popup-search input:focus{border-color:#5c6bc0;background:#fff}
+
+    /* Pestañas */
+    .popup-tabs{
+      display:flex;overflow-x:auto;padding:0 10px;gap:4px;
+      scrollbar-width:none;background:#fff
+    }
+    .popup-tabs::-webkit-scrollbar{display:none}
+    .p-tab{
+      flex:0 0 auto;padding:5px 10px;border:none;border-radius:20px;
+      font-size:11px;font-weight:600;cursor:pointer;
+      background:#f0f0f0;color:#666;transition:all .18s;letter-spacing:.3px;margin:4px 0
+    }
+    .p-tab:hover{background:#e8eaf6;color:#3949ab}
+    .p-tab.active{background:#3949ab;color:#fff;box-shadow:0 2px 8px rgba(57,73,171,.35)}
+
+    /* Cuerpo de símbolos */
+    .popup-body{padding:8px 10px 10px;max-height:200px;overflow-y:auto}
+    .sym-grid{display:flex;flex-wrap:wrap;gap:5px}
+    .sym-grid.hidden{display:none}
+
+    /* Cada símbolo */
+    .s{
+      display:inline-flex;align-items:center;justify-content:center;
+      width:34px;height:34px;
+      background:#f8f9fa;border:1.5px solid #e0e0e0;border-radius:8px;
+      font-size:15px;cursor:pointer;color:#1a237e;
+      transition:all .14s;position:relative;font-family:'Segoe UI',serif;
+    }
+    .s:hover{
+      background:#3949ab;color:#fff;border-color:#3949ab;
+      transform:scale(1.18);z-index:5;box-shadow:0 3px 10px rgba(57,73,171,.4)
+    }
+    /* Tooltip */
+    .s::after{
+      content:attr(data-tip);
+      position:absolute;bottom:calc(100% + 5px);left:50%;transform:translateX(-50%);
+      background:#1a237e;color:#fff;font-size:9px;padding:2px 6px;border-radius:4px;
+      white-space:nowrap;pointer-events:none;font-family:'Courier New',monospace;
+      opacity:0;transition:opacity .12s;z-index:100
+    }
+    .s:hover::after{opacity:1}
+  </style>
+</head>
+<body>
+<!-- ============================ ESTRUCTURA DE LA PÁGINA ============================
+     .container se divide en dos: .sidebar (controles) y .canvas-container (dibujo).
+============================================================================== -->
+<div class="container">
+  <!-- ===================== BARRA LATERAL (controles) ===================== -->
+  <div class="sidebar">
+    <h1>🎨 Editor de Grafos</h1>
+
+    <!-- Sección 1: etiqueta del vértice + teclado matemático (Ω) + paleta de color.
+         El texto escrito aquí se aplica al PRÓXIMO vértice que se cree o al que se
+         haga clic. La barra de "preview" muestra la traducción Unicode → LaTeX. -->
+    <div class="section">
+      <div class="section-title">Etiqueta y Color del Vértice</div>
+      <div class="controls">
+
+        <!-- Fila: input + Ω + X -->
+        <div class="label-row">
+          <input type="text" id="vertexLabel" placeholder="Ej: α₁  v₂  ∀x">
+          <button class="btn-omega" id="btnOmega" title="Abrir teclado matemático" onclick="togglePopup(this)">Ω</button>
+          <button class="btn-clear" title="Limpiar etiqueta" onclick="clearLabel()">✕</button>
+        </div>
+
+        <!-- Preview Unicode → LaTeX -->
+        <div class="label-preview-bar">
+          <span class="prev-sym" id="prevSym">–</span>
+          <span class="prev-arrow">→</span>
+          <span class="prev-latex" id="prevLatex">sin etiqueta</span>
+        </div>
+
+        <!-- Paleta -->
+        <div>
+          <span style="font-size:13px;color:#555;">Paleta de colores:</span>
+          <div class="color-palette" id="colorPalette">
+            <div class="color-swatch selected" data-color="#d3d3d3" style="background:#d3d3d3"></div>
+            <div class="color-swatch" data-color="#ff5252" style="background:#ff5252"></div>
+            <div class="color-swatch" data-color="#ffb300" style="background:#ffb300"></div>
+            <div class="color-swatch" data-color="#ffee58" style="background:#ffee58"></div>
+            <div class="color-swatch" data-color="#66bb6a" style="background:#66bb6a"></div>
+            <div class="color-swatch" data-color="#42a5f5" style="background:#42a5f5"></div>
+            <div class="color-swatch" data-color="#ab47bc" style="background:#ab47bc"></div>
+            <div class="color-swatch" data-color="#8d6e63" style="background:#8d6e63"></div>
+            <div class="color-swatch" data-color="#000000" style="background:#000000"></div>
+            <div class="color-swatch" data-color="#ffffff" style="background:#ffffff"></div>
+            <div class="color-swatch" data-color="#f5f5f5" style="background:#f5f5f5"></div>
+            <div class="color-swatch" data-color="#b0bec5" style="background:#b0bec5"></div>
+            <div class="color-swatch" data-color="#9e9e9e" style="background:#9e9e9e"></div>
+            <div class="color-swatch" data-color="#616161" style="background:#616161"></div>
+            <div class="color-swatch" data-color="#00bcd4" style="background:#00bcd4"></div>
+            <div class="color-swatch" data-color="#009688" style="background:#009688"></div>
+            <div class="color-swatch" data-color="#ff4081" style="background:#ff4081"></div>
+            <div class="color-swatch" data-color="#ff7043" style="background:#ff7043"></div>
+            <div class="color-swatch" data-color="#c0ca33" style="background:#c0ca33"></div>
+            <div class="color-swatch" data-color="#3949ab" style="background:#3949ab"></div>
+            <div class="color-swatch" data-color="#26c6da" style="background:#26c6da"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Sección 2: selección de herramienta. Cada botón llama setMode(modo, este)
+         y queda resaltado como activo. Los números (1–8, 0) coinciden con los
+         atajos de teclado definidos al final del script. -->
+    <div class="section">
+      <div class="section-title">Herramientas de Dibujo</div>
+      <div class="btn-group">
+        <button id="btnVertex"       class="btn btn-vertex tool-btn" onclick="setMode('vertex',this)"><small>1. Vértice</small></button>
+        <button id="btnEdge"         class="btn btn-edge   tool-btn" onclick="setMode('edge',this)"><small>2. Arista Normal</small></button>
+        <button id="btnVertexNoFill" class="btn btn-vertex tool-btn" onclick="setMode('vertexNoFill',this)"><small>3. Texto</small></button>
+        <button id="btnEdgeDashed"   class="btn btn-edge   tool-btn" onclick="setMode('edgeDashed',this)"><small>4. Arista Punteada</small></button>
+        <button id="btnVertexDashed" class="btn btn-vertex tool-btn" onclick="setMode('vertexDashed',this)"><small>5. Vértice Punteado</small></button>
+        <button id="btnEdgeCurved"   class="btn btn-edge   tool-btn" onclick="setMode('edgeCurved',this)"><small>6. Arista Curva</small></button>
+        <button id="btnEdgePlanar"   class="btn btn-edge   tool-btn" onclick="setMode('edgePlanar',this)"><small>7. Arista Planar</small></button>
+        <button id="btnEdgeDrag"     class="btn btn-edge   tool-btn" onclick="setMode('edgeDrag',this)"><small>8. Arrastre</small></button>
+      </div>
+      <button class="btn btn-delete" id="btnDelete" onclick="setMode('delete',this)">0. Borrar Elemento</button>
+    </div>
+
+    <!-- Sección 3: dimensiones de la malla (en celdas). "Actualizar Plano"
+         (updateGrid) recalcula el tamaño del canvas y redibuja. -->
+    <div class="section">
+      <div class="section-title">Configuración del Plano</div>
+      <div class="controls">
+        <div class="control-group">
+          <label>Ancho:</label>
+          <input type="number" id="gridWidth" value="15" min="10" max="100" step="5">
+        </div>
+        <div class="control-group">
+          <label>Alto:</label>
+          <input type="number" id="gridHeight" value="15" min="10" max="100" step="5">
+        </div>
+        <button class="btn btn-process" onclick="updateGrid()">Actualizar Plano</button>
+      </div>
+    </div>
+
+    <!-- Sección 4: nombre base del archivo y acciones de exportación/importación:
+         Procesar (generateLatex), Copiar, Exportar/Importar JSON, Exportar PNG.
+         El <input type=file> oculto se dispara al pulsar "Importar JSON". -->
+    <div class="section">
+      <div class="section-title">Nombre / LaTeX / Exportación</div>
+      <div class="controls">
+        <div class="control-group">
+          <input type="text" id="graphName" placeholder="nombre_grafo"
+                 style="flex:1;padding:8px 12px;border:2px solid #e0e0e0;border-radius:8px;font-size:14px">
+        </div>
+      </div>
+      <div style="display:flex;gap:10px;margin-top:10px">
+        <button class="btn btn-process" style="flex:1" onclick="generateLatex()">Procesar</button>
+        <button class="btn" style="flex:1;background:#4caf50;color:#fff" onclick="copyLatex()">Copiar</button>
+      </div>
+      <div style="display:flex;gap:10px;margin-top:10px">
+        <button class="btn" style="flex:1;background:#1976d2;color:#fff" onclick="exportJSON()">Exportar JSON</button>
+        <button class="btn" style="flex:1;background:#6a1b9a;color:#fff" onclick="document.getElementById('importFile').click()">Importar JSON</button>
+      </div>
+      <div style="display:flex;gap:10px;margin-top:10px">
+        <button class="btn" style="flex:1;background:#ff9800;color:#fff" onclick="exportPNG()">Exportar PNG</button>
+      </div>
+      <input type="file" id="importFile" accept="application/json" style="display:none" onchange="handleImportJSON(this.files)">
+      <textarea id="latexOutput" readonly placeholder="El código LaTeX aparecerá aquí..." style="margin-top:10px"></textarea>
+    </div>
+  </div>
+
+  <!-- ===================== ÁREA DE DIBUJO ===================== -->
+  <!-- El recuadro #coordinates muestra en vivo la posición (en unidades de malla,
+       eje Y hacia arriba) del cursor; #canvas es la superficie de dibujo. -->
+  <div class="canvas-container">
+    <div class="coordinates" id="coordinates">X: 0.0, Y: 0.0</div>
+    <canvas id="canvas"></canvas>
+  </div>
+</div>
+
+<!-- ════════════════════════════════════════════════════════════════════════
+     TECLADO MATEMÁTICO FLOTANTE
+     ------------------------------------------------------------------------
+     Ventana emergente (position:fixed) que se abre con el botón Ω. Tiene:
+       · una barra de búsqueda (searchSymbols),
+       · pestañas por categoría (griegas, subíndices, conjuntos, flechas…),
+       · una rejilla de símbolos clicables que se insertan en la etiqueta.
+     Su contenido se construye dinámicamente en JS a partir del arreglo CATS.
+     ════════════════════════════════════════════════════════════════════════ -->
+<div id="mathPopup">
+  <div class="popup-header" id="popupHeader">
+    <span class="popup-title">⌨ Teclado Matemático</span>
+    <button class="popup-close" onclick="closePopup()">✕</button>
+  </div>
+
+  <div class="popup-search">
+    <input type="text" id="symSearch" placeholder="🔍 Buscar: alpha, suma, flecha, union..." oninput="searchSymbols(this.value)">
+  </div>
+
+  <!-- Resultados de búsqueda (se muestra solo al buscar) -->
+  <div class="popup-body" id="searchBody" style="display:none">
+    <div class="sym-grid" id="searchGrid"></div>
+  </div>
+
+  <!-- Pestañas + paneles normales -->
+  <div id="normalView">
+    <div class="popup-tabs" id="popupTabs"></div>
+    <div class="popup-body">
+      <div id="popupPanels"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+// ════════════════════════════════════════════════════════════════════════════
+//  CATÁLOGO DE SÍMBOLOS MATEMÁTICOS
+//  ---------------------------------------------------------------------------
+//  CATS es un arreglo de categorías. Cada categoría tiene:
+//    id    : identificador interno (para las pestañas/paneles del popup)
+//    label : texto corto que se muestra en la pestaña
+//    syms  : lista de símbolos, cada uno { sym, latex, name? }
+//            · sym   = carácter Unicode que se inserta en la etiqueta y se ve
+//                      en el lienzo.
+//            · latex = comando LaTeX equivalente, usado al exportar.
+//            · name  = palabras clave (opcional) para que el buscador lo encuentre.
+//  Más abajo se construye un mapa Unicode→LaTeX (U2L) a partir de esta tabla.
+// ════════════════════════════════════════════════════════════════════════════
+const CATS = [
+  { id:'griegas', label:'α Min.', syms:[
+    {sym:'α',latex:'\\alpha'},{sym:'β',latex:'\\beta'},{sym:'γ',latex:'\\gamma'},
+    {sym:'δ',latex:'\\delta'},{sym:'ε',latex:'\\varepsilon'},{sym:'ζ',latex:'\\zeta'},
+    {sym:'η',latex:'\\eta'},{sym:'θ',latex:'\\theta'},{sym:'ι',latex:'\\iota'},
+    {sym:'κ',latex:'\\kappa'},{sym:'λ',latex:'\\lambda'},{sym:'μ',latex:'\\mu'},
+    {sym:'ν',latex:'\\nu'},{sym:'ξ',latex:'\\xi'},{sym:'π',latex:'\\pi'},
+    {sym:'ρ',latex:'\\rho'},{sym:'σ',latex:'\\sigma'},{sym:'τ',latex:'\\tau'},
+    {sym:'υ',latex:'\\upsilon'},{sym:'φ',latex:'\\varphi'},{sym:'χ',latex:'\\chi'},
+    {sym:'ψ',latex:'\\psi'},{sym:'ω',latex:'\\omega'},
+  ]},
+  { id:'griegas_may', label:'Γ May.', syms:[
+    {sym:'Γ',latex:'\\Gamma'},{sym:'Δ',latex:'\\Delta'},{sym:'Θ',latex:'\\Theta'},
+    {sym:'Λ',latex:'\\Lambda'},{sym:'Ξ',latex:'\\Xi'},{sym:'Π',latex:'\\Pi'},
+    {sym:'Σ',latex:'\\Sigma'},{sym:'Υ',latex:'\\Upsilon'},{sym:'Φ',latex:'\\Phi'},
+    {sym:'Ψ',latex:'\\Psi'},{sym:'Ω',latex:'\\Omega'},
+  ]},
+  { id:'sub', label:'₁ Sub', syms:[
+    {sym:'₀',latex:'_0',name:'sub 0'},{sym:'₁',latex:'_1',name:'sub 1'},
+    {sym:'₂',latex:'_2',name:'sub 2'},{sym:'₃',latex:'_3',name:'sub 3'},
+    {sym:'₄',latex:'_4',name:'sub 4'},{sym:'₅',latex:'_5',name:'sub 5'},
+    {sym:'₆',latex:'_6',name:'sub 6'},{sym:'₇',latex:'_7',name:'sub 7'},
+    {sym:'₈',latex:'_8',name:'sub 8'},{sym:'₉',latex:'_9',name:'sub 9'},
+    {sym:'ₙ',latex:'_n',name:'sub n'},{sym:'ₖ',latex:'_k',name:'sub k'},
+    {sym:'ᵢ',latex:'_i',name:'sub i'},{sym:'ⱼ',latex:'_j',name:'sub j'},
+    {sym:'ₘ',latex:'_m',name:'sub m'},{sym:'ₐ',latex:'_a',name:'sub a'},
+    {sym:'ₓ',latex:'_x',name:'sub x'},{sym:'₊',latex:'_+',name:'sub plus'},
+    {sym:'₋',latex:'_-',name:'sub minus'},
+  ]},
+  { id:'sup', label:'² Super', syms:[
+    {sym:'⁰',latex:'^0',name:'sup 0'},{sym:'¹',latex:'^1',name:'sup 1'},
+    {sym:'²',latex:'^2',name:'sup 2'},{sym:'³',latex:'^3',name:'sup 3'},
+    {sym:'⁴',latex:'^4',name:'sup 4'},{sym:'⁵',latex:'^5',name:'sup 5'},
+    {sym:'⁶',latex:'^6',name:'sup 6'},{sym:'⁷',latex:'^7',name:'sup 7'},
+    {sym:'⁸',latex:'^8',name:'sup 8'},{sym:'⁹',latex:'^9',name:'sup 9'},
+    {sym:'ⁿ',latex:'^n',name:'sup n'},{sym:'ᵏ',latex:'^k',name:'sup k'},
+    {sym:'ⁱ',latex:'^i',name:'sup i'},{sym:'ᵐ',latex:'^m',name:'sup m'},
+    {sym:'ᵃ',latex:'^a',name:'sup a'},{sym:'⁺',latex:'^+',name:'sup plus'},
+    {sym:'⁻',latex:'^-',name:'sup minus'},
+  ]},
+  { id:'conj', label:'∈ Conj.', syms:[
+    {sym:'∈',latex:'\\in',name:'pertenece in'},{sym:'∉',latex:'\\notin',name:'no pertenece notin'},
+    {sym:'⊂',latex:'\\subset',name:'subconjunto subset'},{sym:'⊃',latex:'\\supset',name:'superconjunto supset'},
+    {sym:'⊆',latex:'\\subseteq',name:'subconjunto igual subseteq'},{sym:'⊇',latex:'\\supseteq',name:'superconjunto igual supseteq'},
+    {sym:'∪',latex:'\\cup',name:'union cup'},{sym:'∩',latex:'\\cap',name:'interseccion cap'},
+    {sym:'∅',latex:'\\emptyset',name:'vacio empty conjunto'},{sym:'∖',latex:'\\setminus',name:'diferencia setminus'},
+    {sym:'ℕ',latex:'\\mathbb{N}',name:'naturales N'},{sym:'ℤ',latex:'\\mathbb{Z}',name:'enteros Z'},
+    {sym:'ℚ',latex:'\\mathbb{Q}',name:'racionales Q'},{sym:'ℝ',latex:'\\mathbb{R}',name:'reales R'},
+    {sym:'ℂ',latex:'\\mathbb{C}',name:'complejos C'},{sym:'℘',latex:'\\wp',name:'potencia partes wp'},
+  ]},
+  { id:'op', label:'∀ Op.', syms:[
+    {sym:'∀',latex:'\\forall',name:'para todo forall'},{sym:'∃',latex:'\\exists',name:'existe exists'},
+    {sym:'∄',latex:'\\nexists',name:'no existe nexists'},{sym:'¬',latex:'\\neg',name:'negacion neg not'},
+    {sym:'∧',latex:'\\wedge',name:'y and wedge'},{sym:'∨',latex:'\\vee',name:'o or vee'},
+    {sym:'⊕',latex:'\\oplus',name:'xor oplus suma directa'},{sym:'≤',latex:'\\leq',name:'menor igual leq'},
+    {sym:'≥',latex:'\\geq',name:'mayor igual geq'},{sym:'≠',latex:'\\neq',name:'distinto diferente neq'},
+    {sym:'≡',latex:'\\equiv',name:'equivalente equiv'},{sym:'≅',latex:'\\cong',name:'congruente cong'},
+    {sym:'∼',latex:'\\sim',name:'similar sim'},{sym:'≈',latex:'\\approx',name:'aproximado approx'},
+    {sym:'⊥',latex:'\\perp',name:'perpendicular perp'},{sym:'∥',latex:'\\parallel',name:'paralelo parallel'},
+    {sym:'±',latex:'\\pm',name:'mas menos pm'},{sym:'×',latex:'\\times',name:'producto times cruz'},
+    {sym:'÷',latex:'\\div',name:'division div'},{sym:'·',latex:'\\cdot',name:'punto cdot producto'},
+    {sym:'∑',latex:'\\sum',name:'suma sumatoria sum'},{sym:'∏',latex:'\\prod',name:'producto productoria prod'},
+    {sym:'∫',latex:'\\int',name:'integral int'},{sym:'√',latex:'\\sqrt',name:'raiz sqrt cuadrada'},
+    {sym:'∞',latex:'\\infty',name:'infinito infty'},{sym:'∂',latex:'\\partial',name:'parcial partial'},
+    {sym:'∇',latex:'\\nabla',name:'nabla gradiente'},
+  ]},
+  { id:'flechas', label:'→ Flechas', syms:[
+    {sym:'→',latex:'\\to',name:'flecha derecha to'},{sym:'←',latex:'\\leftarrow',name:'flecha izquierda leftarrow'},
+    {sym:'↔',latex:'\\leftrightarrow',name:'flecha doble leftrightarrow'},{sym:'⇒',latex:'\\Rightarrow',name:'implica Rightarrow doble'},
+    {sym:'⇐',latex:'\\Leftarrow',name:'implicado Leftarrow'},{sym:'⇔',latex:'\\Leftrightarrow',name:'iff si solo si Leftrightarrow'},
+    {sym:'↑',latex:'\\uparrow',name:'arriba uparrow'},{sym:'↓',latex:'\\downarrow',name:'abajo downarrow'},
+    {sym:'↕',latex:'\\updownarrow',name:'arriba abajo updownarrow'},{sym:'↗',latex:'\\nearrow',name:'noreste nearrow'},
+    {sym:'↘',latex:'\\searrow',name:'sureste searrow'},{sym:'↙',latex:'\\swarrow',name:'suroeste swarrow'},
+    {sym:'↖',latex:'\\nwarrow',name:'noroeste nwarrow'},{sym:'↦',latex:'\\mapsto',name:'mapea mapsto'},
+    {sym:'⟶',latex:'\\longrightarrow',name:'larga derecha longrightarrow'},{sym:'⟵',latex:'\\longleftarrow',name:'larga izquierda longleftarrow'},
+    {sym:'⟺',latex:'\\Longleftrightarrow',name:'iff largo Longleftrightarrow'},
+  ]},
+  { id:'otros', label:'★ Otros', syms:[
+    {sym:'′',latex:"'",name:'prima'},{sym:'″',latex:"''",name:'doble prima'},
+    {sym:'|',latex:'|',name:'barra vertical'},{sym:'‖',latex:'\\|',name:'doble barra norma'},
+    {sym:'⌈',latex:'\\lceil',name:'techo izquierdo lceil'},{sym:'⌉',latex:'\\rceil',name:'techo derecho rceil'},
+    {sym:'⌊',latex:'\\lfloor',name:'piso izquierdo lfloor'},{sym:'⌋',latex:'\\rfloor',name:'piso derecho rfloor'},
+    {sym:'⟨',latex:'\\langle',name:'angulo izquierdo langle'},{sym:'⟩',latex:'\\rangle',name:'angulo derecho rangle'},
+    {sym:'†',latex:'\\dagger',name:'daga dagger'},{sym:'…',latex:'\\ldots',name:'puntos ldots'},
+    {sym:'⋯',latex:'\\cdots',name:'puntos centrados cdots'},{sym:'⋮',latex:'\\vdots',name:'puntos verticales vdots'},
+    {sym:'⋱',latex:'\\ddots',name:'puntos diagonales ddots'},{sym:'★',latex:'\\star',name:'estrella star'},
+    {sym:'∘',latex:'\\circ',name:'composicion circ circulo'},{sym:'•',latex:'\\bullet',name:'bala bullet punto'},
+    {sym:'◻',latex:'\\square',name:'cuadrado square'},{sym:'♦',latex:'\\Diamond',name:'diamante Diamond'},
+  ]},
+];
+
+// ── Mapa de traducción Unicode → LaTeX ──
+// Se recorre todo el catálogo y se memoriza, para cada carácter, su comando
+// LaTeX. (El "if(!(s.sym in U2L))" evita que un duplicado pise al primero.)
+const U2L = {};
+CATS.forEach(cat => cat.syms.forEach(s => { if(!(s.sym in U2L)) U2L[s.sym] = s.latex; }));
+
+// ── Convertir una etiqueta (texto con símbolos Unicode) a su forma LaTeX ──
+// Cada carácter que esté en el mapa se sustituye por su comando; el resto se
+// deja igual. Ej: "α₁" → "\alpha_1".
+function labelToLatex(text){
+  if(!text) return '';
+  let r='';
+  for(const ch of text) r += (ch in U2L) ? U2L[ch] : ch;
+  return r;
+}
+
+// ── Vista previa en vivo: muestra el texto tal cual y su traducción LaTeX
+//    debajo del campo de etiqueta, actualizándose en cada tecla. ──
+function updatePreview(){
+  const val = document.getElementById('vertexLabel').value;
+  document.getElementById('prevSym').textContent   = val || '–';
+  document.getElementById('prevLatex').textContent = val ? labelToLatex(val) : 'sin etiqueta';
+}
+document.getElementById('vertexLabel').addEventListener('input', updatePreview);
+updatePreview();
+
+// Vacía el campo de etiqueta (botón ✕) y devuelve el foco para seguir escribiendo.
+function clearLabel(){
+  document.getElementById('vertexLabel').value='';
+  updatePreview();
+  document.getElementById('vertexLabel').focus();
+}
+
+// ── Inserta un símbolo en la posición exacta del cursor dentro del campo de
+//    etiqueta (respeta el texto seleccionado, que reemplaza), y reposiciona
+//    el cursor justo después del símbolo insertado. ──
+function insertSym(sym){
+  const inp=document.getElementById('vertexLabel');
+  const s=inp.selectionStart, e=inp.selectionEnd;
+  inp.value=inp.value.slice(0,s)+sym+inp.value.slice(e);
+  inp.setSelectionRange(s+sym.length,s+sym.length);
+  inp.focus();
+  updatePreview();
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+//  POPUP: construcción dinámica de pestañas y rejillas de símbolos
+// ════════════════════════════════════════════════════════════════════════════
+let popupOpen=false; // estado: ¿el teclado está visible?
+
+// IIFE (función autoejecutable): al cargar la página, recorre CATS y genera
+// una pestaña + una rejilla de botones por categoría. Cada botón inserta su
+// símbolo al hacer clic y muestra su comando LaTeX como tooltip.
+(function buildPopup(){
+  const tabsEl=document.getElementById('popupTabs');
+  const panelsEl=document.getElementById('popupPanels');
+  CATS.forEach((cat,i)=>{
+    // Pestaña
+    const tab=document.createElement('button');
+    tab.className='p-tab'+(i===0?' active':'');
+    tab.textContent=cat.label;
+    tab.addEventListener('click',()=>switchCat(cat.id,tab));
+    tabsEl.appendChild(tab);
+    // Grid
+    const grid=document.createElement('div');
+    grid.className='sym-grid'+(i!==0?' hidden':'');
+    grid.id='pg-'+cat.id;
+    cat.syms.forEach(item=>{
+      const btn=document.createElement('button');
+      btn.className='s';
+      btn.textContent=item.sym;
+      btn.setAttribute('data-tip', item.latex);
+      btn.title=(item.name||'')+' → '+item.latex;
+      btn.addEventListener('click',()=>insertSym(item.sym));
+      grid.appendChild(btn);
+    });
+    panelsEl.appendChild(grid);
+  });
+})();
+
+// Cambia de pestaña: oculta todas las rejillas y muestra solo la elegida,
+// además de limpiar cualquier búsqueda activa.
+function switchCat(id, tabEl){
+  document.querySelectorAll('.p-tab').forEach(t=>t.classList.remove('active'));
+  document.querySelectorAll('.sym-grid').forEach(g=>g.classList.add('hidden'));
+  tabEl.classList.add('active');
+  const pg=document.getElementById('pg-'+id);
+  if(pg) pg.classList.remove('hidden');
+  // Volver a vista normal (limpiar búsqueda)
+  document.getElementById('symSearch').value='';
+  document.getElementById('searchBody').style.display='none';
+  document.getElementById('normalView').style.display='';
+}
+
+// Búsqueda de símbolos: filtra TODO el catálogo por nombre, carácter o comando
+// LaTeX y muestra los resultados en una rejilla aparte. Con la caja vacía vuelve
+// a la vista normal de pestañas.
+function searchSymbols(q){
+  const sb=document.getElementById('searchBody');
+  const nv=document.getElementById('normalView');
+  const sg=document.getElementById('searchGrid');
+  q=q.trim().toLowerCase();
+  if(!q){ sb.style.display='none'; nv.style.display=''; return; }
+  sb.style.display=''; nv.style.display='none';
+  sg.innerHTML='';
+  const hits=CATS.flatMap(c=>c.syms).filter(s=>
+    (s.name||'').toLowerCase().includes(q)||s.sym.includes(q)||s.latex.toLowerCase().includes(q)
+  );
+  if(!hits.length){
+    sg.innerHTML='<span style="font-size:12px;color:#999;padding:4px 0">Sin resultados</span>';
+  } else {
+    hits.forEach(item=>{
+      const btn=document.createElement('button');
+      btn.className='s'; btn.textContent=item.sym;
+      btn.setAttribute('data-tip',item.latex);
+      btn.title=(item.name||'')+' → '+item.latex;
+      btn.addEventListener('click',()=>insertSym(item.sym));
+      sg.appendChild(btn);
+    });
+  }
+}
+
+// Coloca el popup junto al botón Ω; si no cabe a la derecha lo pone a la
+// izquierda, y lo ajusta verticalmente para que no se salga de la ventana.
+function positionPopup(triggerBtn){
+  const popup=document.getElementById('mathPopup');
+  const r=triggerBtn.getBoundingClientRect();
+  const pw=370, ph=360;
+  let left=r.right+10, top=r.top;
+  if(left+pw>window.innerWidth-10) left=r.left-pw-10;
+  if(top+ph>window.innerHeight-10) top=window.innerHeight-ph-10;
+  if(top<10) top=10;
+  popup.style.left=left+'px'; popup.style.top=top+'px';
+}
+
+// Abre/cierra el teclado matemático (botón Ω). Al abrir, lo posiciona y
+// reinicia la búsqueda; al cerrar, oculta la ventana.
+function togglePopup(btn){
+  popupOpen=!popupOpen;
+  btn.classList.toggle('open',popupOpen);
+  const popup=document.getElementById('mathPopup');
+  if(popupOpen){
+    positionPopup(btn);
+    popup.classList.add('visible');
+    // Limpiar búsqueda al abrir
+    document.getElementById('symSearch').value='';
+    document.getElementById('searchBody').style.display='none';
+    document.getElementById('normalView').style.display='';
+  } else {
+    popup.classList.remove('visible');
+  }
+}
+
+// Cierra el popup y quita el resaltado del botón Ω.
+function closePopup(){
+  popupOpen=false;
+  document.getElementById('mathPopup').classList.remove('visible');
+  document.getElementById('btnOmega').classList.remove('open');
+}
+
+// Si se hace clic fuera del popup (y no sobre el botón Ω), se cierra.
+document.addEventListener('mousedown',e=>{
+  const popup=document.getElementById('mathPopup');
+  const btn=document.getElementById('btnOmega');
+  if(popupOpen&&!popup.contains(e.target)&&e.target!==btn&&!btn.contains(e.target)){
+    closePopup();
+  }
+});
+
+// Permite arrastrar el popup tomándolo por su cabecera (header). Guarda el
+// desfase entre el cursor y la esquina del popup, y lo mantiene dentro de la
+// ventana mientras se mueve.
+(function makeDraggable(){
+  const popup=document.getElementById('mathPopup');
+  const header=document.getElementById('popupHeader');
+  let drag=false,ox=0,oy=0;
+  header.addEventListener('mousedown',e=>{
+    if(e.target.classList.contains('popup-close')) return;
+    drag=true;
+    ox=e.clientX-popup.getBoundingClientRect().left;
+    oy=e.clientY-popup.getBoundingClientRect().top;
+    e.preventDefault();
+  });
+  document.addEventListener('mousemove',e=>{
+    if(!drag) return;
+    let l=Math.max(0,Math.min(e.clientX-ox, window.innerWidth-popup.offsetWidth));
+    let t=Math.max(0,Math.min(e.clientY-oy, window.innerHeight-popup.offsetHeight));
+    popup.style.left=l+'px'; popup.style.top=t+'px';
+  });
+  document.addEventListener('mouseup',()=>drag=false);
+})();
+
+// La tecla Escape también cierra el teclado matemático.
+document.addEventListener('keydown',ev=>{ if(ev.key==='Escape'&&popupOpen) closePopup(); });
+
+// ════════════════════════════════════════════════════════════════════════════
+//  CANVAS / ESTADO DEL GRAFO
+//  ---------------------------------------------------------------------------
+//  Modelo de datos:
+//    vertices : [{ id, x, y, type:'normal'|'noFill'|'dashed', label, color }]
+//    edges    : [{ startId, endId, type:'normal'|'dashed', curved, controlPoint? }]
+//  Las aristas guardan el ID de cada vértice (startId/endId), NO una copia de
+//  sus coordenadas. Así, al mover un vértice, las aristas conectadas lo siguen
+//  automáticamente (se resuelven sus coordenadas en cada redibujado).
+//  Las coordenadas internas están en PÍXELES con el eje Y hacia ABAJO (canvas);
+//  la conversión a unidades de malla con Y hacia arriba se hace al exportar.
+// ════════════════════════════════════════════════════════════════════════════
+const canvas=document.getElementById('canvas');
+const ctx=canvas.getContext('2d');
+let gridSize=40,gridWidth=20,gridHeight=15; // celda=40px; malla de 20x15 por defecto
+let mode='vertex';                          // herramienta activa
+let vertices=[],edges=[];                   // datos del grafo
+let hoveredPoint=null,    // punto de la malla bajo el cursor (snapeado)
+    selectedVertex=null,  // 1er extremo en arista curva manual
+    curvePoint=null,      // 2º extremo en arista curva manual
+    tempEdgeStart=null;   // 1er extremo al construir aristas (recta/punteada/planar)
+let currentColor='#d3d3d3';                 // color elegido en la paleta
+let _nextId=1;                              // contador para asignar IDs únicos
+function newId(){ return _nextId++; }       // devuelve el siguiente ID y lo incrementa
+
+// ── Resolución de coordenadas de un extremo de arista ──
+// vById: busca un vértice por su ID.
+function vById(id){ return vertices.find(v=>v.id===id); }
+// Devuelve {x,y} para un extremo de arista (puede ser id o coord directa)
+function resolveEnd(ref){
+  if(typeof ref==='number'){ const v=vById(ref); return v?{x:v.x,y:v.y}:null; }
+  return ref; // objeto {x,y} legacy o punto libre
+}
+
+// Lee Ancho/Alto de los inputs, redimensiona el canvas (celdas × tamaño) y redibuja.
+function updateGrid(){
+  gridWidth=parseInt(document.getElementById('gridWidth').value);
+  gridHeight=parseInt(document.getElementById('gridHeight').value);
+  canvas.width=gridWidth*gridSize; canvas.height=gridHeight*gridSize;
+  draw();
+}
+// Cambia la herramienta activa, limpia cualquier construcción a medias y
+// resalta el botón pulsado. También ajusta el cursor según el modo.
+function setMode(newMode,btn){
+  mode=newMode; selectedVertex=null; tempEdgeStart=null; curvePoint=null;
+  hoveredEdgeInfo=null; draggingEdge=null; edgeDragIsDragging=false; edgeDragPreviewCP=null;
+  document.querySelectorAll('.tool-btn').forEach(b=>b.classList.remove('active'));
+  if(btn) btn.classList.add('active');
+  canvas.style.cursor=mode==='delete'?'pointer':'crosshair';
+  draw();
+}
+// Ajusta un punto al medio-paso de la malla más cercano (permite colocar en
+// centros y en mitades de celda).
+function snapToGrid(x,y){const s=gridSize/2;return{x:Math.round(x/s)*s,y:Math.round(y/s)*s};}
+// Convierte coordenadas de PÍXEL (Y hacia abajo) a UNIDADES DE MALLA (Y hacia
+// arriba, como en matemáticas/TikZ). Recorta ceros sobrantes para un texto limpio.
+function coordsToLatex(x,y){
+  const X=(x/gridSize).toFixed(2).replace(/\.?0+$/,'');
+  const Y=((canvas.height-y)/gridSize).toFixed(2).replace(/\.?0+$/,'');
+  return{x:X,y:Y};
+}
+// Dibuja la cuadrícula: líneas principales (cada celda) y líneas finas
+// (a mitad de celda, para guiar el snap).
+function drawGrid(){
+  ctx.strokeStyle='#e0e0e0';ctx.lineWidth=1;
+  for(let x=0;x<=canvas.width;x+=gridSize){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,canvas.height);ctx.stroke();}
+  for(let y=0;y<=canvas.height;y+=gridSize){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(canvas.width,y);ctx.stroke();}
+  ctx.strokeStyle='#f0f0f0';ctx.lineWidth=0.5;
+  for(let x=gridSize/2;x<canvas.width;x+=gridSize){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,canvas.height);ctx.stroke();}
+  for(let y=gridSize/2;y<canvas.height;y+=gridSize){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(canvas.width,y);ctx.stroke();}
+}
+// Dibuja un vértice en el contexto dado (sirve tanto para el canvas en pantalla
+// como para el canvas temporal de exportación a PNG):
+//   · 'normal'  → círculo relleno con borde sólido.
+//   · 'dashed'  → círculo relleno con borde punteado.
+//   · 'noFill'  → no dibuja círculo (solo se usará para texto).
+// Si el vértice tiene etiqueta, la escribe centrada encima.
+function drawVertexOnContext(c,v){
+  const r=12;
+  c.beginPath();c.arc(v.x,v.y,r,0,Math.PI*2);
+  const col=v.color||(v.type==='normal'?'#d3d3d3':'#ffffff');
+  if(v.type==='normal'){c.fillStyle=col;c.fill();c.strokeStyle='#000';c.lineWidth=2;c.stroke();}
+  else if(v.type==='dashed'){c.fillStyle=col;c.fill();c.setLineDash([5,5]);c.strokeStyle='#000';c.lineWidth=2;c.stroke();c.setLineDash([]);}
+  if(v.label){c.fillStyle='#000';c.font='bold 14px Arial';c.textAlign='center';c.textBaseline='middle';c.fillText(v.label,v.x,v.y);}
+}
+// Dibuja una arista. Resuelve las coordenadas de ambos extremos (por ID o,
+// para datos heredados, por objeto {x,y}). Si es curva, usa una curva
+// cuadrática de Bézier con su punto de control; si es punteada, aplica el
+// patrón de guiones.
+function drawEdgeOnContext(c,e){
+  const s=resolveEnd(e.startId!=null?e.startId:e.start);
+  const en=resolveEnd(e.endId!=null?e.endId:e.end);
+  if(!s||!en) return;
+  c.strokeStyle='#000';c.lineWidth=2;
+  if(e.type==='dashed') c.setLineDash([5,5]);
+  c.beginPath();
+  if(e.curved&&e.controlPoint){c.moveTo(s.x,s.y);c.quadraticCurveTo(e.controlPoint.x,e.controlPoint.y,en.x,en.y);}
+  else{c.moveTo(s.x,s.y);c.lineTo(en.x,en.y);}
+  c.stroke();c.setLineDash([]);
+}
+function drawVertex(v){drawVertexOnContext(ctx,v);}
+function drawEdge(e){drawEdgeOnContext(ctx,e);}
+function drawHoverPoint(){
+  if(hoveredPoint){ctx.fillStyle='rgba(102,126,234,0.3)';ctx.beginPath();ctx.arc(hoveredPoint.x,hoveredPoint.y,8,0,Math.PI*2);ctx.fill();}
+}
+// ── Punto medio de una arista. Para aristas curvas evalúa la Bézier en t=0.5
+//    (no el promedio de los extremos); para rectas usa el promedio simple.
+//    Se usa para colocar el "tirador" del modo de arrastre (edgeDrag). ──
+function edgeMidpoint(e){
+  const s=resolveEnd(e.startId!=null?e.startId:e.start);
+  const en=resolveEnd(e.endId!=null?e.endId:e.end);
+  if(!s||!en) return null;
+  if(e.curved&&e.controlPoint){
+    // Punto en t=0.5 de la curva cuadrática de Bézier
+    const t=0.5;
+    return {
+      x:(1-t)*(1-t)*s.x + 2*(1-t)*t*e.controlPoint.x + t*t*en.x,
+      y:(1-t)*(1-t)*s.y + 2*(1-t)*t*e.controlPoint.y + t*t*en.y
+    };
+  }
+  return {x:(s.x+en.x)/2, y:(s.y+en.y)/2};
+}
+
+// ── Encontrar la arista más cercana al cursor (para edgeDrag hover) ──
+// Devuelve {edge, mid} o null
+function findNearEdge(x,y){
+  const HOVER_R=18; // radio de detección alrededor del punto medio
+  let best=null, bestD=Infinity;
+  for(const e of edges){
+    const mid=edgeMidpoint(e);
+    if(!mid) continue;
+    const d=Math.hypot(x-mid.x,y-mid.y);
+    if(d<HOVER_R && d<bestD){ bestD=d; best={edge:e,mid}; }
+  }
+  return best;
+}
+
+// ── Estado del arrastre de aristas (herramienta 8: "Arrastre") ──
+let hoveredEdgeInfo=null;   // {edge, mid} — arista resaltada bajo el cursor
+let draggingEdge=null;      // arista que se está arrastrando ahora mismo
+let edgeDragStartX=0, edgeDragStartY=0; // punto inicial del arrastre (para el umbral)
+let edgeDragIsDragging=false;           // ¿ya superó el umbral y se considera arrastre?
+let edgeDragPreviewCP=null; // punto de control provisional que se previsualiza
+
+// ════════════════════════════════════════════════════════════════════════════
+//  draw(): redibuja TODO el lienzo en cada cambio. Orden de pintado:
+//   1) limpia y dibuja la malla,
+//   2) aristas (salvo la que se arrastra, que se pinta como preview punteado),
+//   3) preview de arista nueva en construcción,
+//   4) vértices,
+//   5) ayudas visuales del arrastre (tirador, punto snapeado) y punto hover.
+// ════════════════════════════════════════════════════════════════════════════
+function draw(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  drawGrid();
+
+  // Dibujar aristas normalmente, excepto la que está siendo arrastrada
+  edges.forEach(e=>{
+    if(e===draggingEdge && edgeDragIsDragging) return; // se dibuja abajo como preview
+    drawEdge(e);
+  });
+
+  // Preview punteado de la arista durante el drag
+  if(draggingEdge && edgeDragIsDragging && edgeDragPreviewCP){
+    const s=resolveEnd(draggingEdge.startId!=null?draggingEdge.startId:draggingEdge.start);
+    const en=resolveEnd(draggingEdge.endId!=null?draggingEdge.endId:draggingEdge.end);
+    if(s&&en){
+      ctx.strokeStyle='#1565c0';ctx.lineWidth=2;ctx.setLineDash([6,4]);
+      ctx.beginPath();
+      ctx.moveTo(s.x,s.y);
+      ctx.quadraticCurveTo(edgeDragPreviewCP.x,edgeDragPreviewCP.y,en.x,en.y);
+      ctx.stroke();ctx.setLineDash([]);
+    }
+  }
+
+  // Preview de arista nueva en construcción
+  if((tempEdgeStart)&&hoveredPoint&&(mode==='edge'||mode==='edgeDashed'||mode==='edgePlanar')){
+    ctx.strokeStyle='rgba(102,126,234,0.5)';ctx.lineWidth=2;ctx.setLineDash([5,5]);
+    ctx.beginPath();ctx.moveTo(tempEdgeStart.x,tempEdgeStart.y);ctx.lineTo(hoveredPoint.x,hoveredPoint.y);ctx.stroke();ctx.setLineDash([]);
+  }
+
+  vertices.forEach(drawVertex);
+
+  // Círculo azul en el punto medio de la arista hover (modo edgeDrag)
+  if(mode==='edgeDrag' && hoveredEdgeInfo && !draggingEdge){
+    const {mid}=hoveredEdgeInfo;
+    ctx.beginPath();ctx.arc(mid.x,mid.y,8,0,Math.PI*2);
+    ctx.fillStyle='rgba(21,101,192,0.85)';ctx.fill();
+    ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.stroke();
+  }
+
+  // Punto snapeado visual durante el drag (donde está el cursor sobre la grilla)
+  if(draggingEdge && edgeDragIsDragging && edgeDragPreviewCP){
+    // Recuperar el punto snapeado: inversa de CP = 2*snap - 0.5*A - 0.5*B
+    // snap = (CP + 0.5*A + 0.5*B) / 2
+    const s2=resolveEnd(draggingEdge.startId!=null?draggingEdge.startId:draggingEdge.start);
+    const en2=resolveEnd(draggingEdge.endId!=null?draggingEdge.endId:draggingEdge.end);
+    if(s2&&en2){
+      const snapX=(edgeDragPreviewCP.x + 0.5*s2.x + 0.5*en2.x)/2;
+      const snapY=(edgeDragPreviewCP.y + 0.5*s2.y + 0.5*en2.y)/2;
+      ctx.beginPath();ctx.arc(snapX,snapY,6,0,Math.PI*2);
+      ctx.fillStyle='#1565c0';ctx.fill();
+      ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.stroke();
+    }
+  }
+
+  drawHoverPoint();
+}
+// findVertex: ¿hay un vértice a menos de 15px del punto? (para clic/selección).
+function findVertex(x,y){return vertices.find(v=>Math.hypot(v.x-x,v.y-y)<15);}
+// vertexExists: ¿ya existe un vértice EXACTAMENTE en esa coordenada snapeada?
+function vertexExists(sx,sy){return vertices.some(v=>v.x===sx&&v.y===sy);}
+// pointToLineDistance: distancia de un punto al SEGMENTO (no a la recta infinita),
+// proyectando y recortando t∈[0,1]. Se usa para detectar clics sobre aristas.
+function pointToLineDistance(px,py,x1,y1,x2,y2){
+  const A=px-x1,B=py-y1,C=x2-x1,D=y2-y1,dot=A*C+B*D,len=C*C+D*D;
+  const t=len?dot/len:-1;
+  let xx,yy;
+  if(t<0){xx=x1;yy=y1}else if(t>1){xx=x2;yy=y2}else{xx=x1+t*C;yy=y1+t*D}
+  return Math.hypot(px-xx,py-yy);
+}
+// findEdge: devuelve la arista cercana al punto (≤10px). Para curvas, aproxima
+// la curva por los dos tramos recta A→CP y CP→B.
+function findEdge(x,y){
+  for(const e of edges){
+    const s=resolveEnd(e.startId!=null?e.startId:e.start);
+    const en=resolveEnd(e.endId!=null?e.endId:e.end);
+    if(!s||!en) continue;
+    if(e.curved&&e.controlPoint){
+      if(pointToLineDistance(x,y,s.x,s.y,e.controlPoint.x,e.controlPoint.y)<10||
+         pointToLineDistance(x,y,e.controlPoint.x,e.controlPoint.y,en.x,en.y)<10) return e;
+    } else if(pointToLineDistance(x,y,s.x,s.y,en.x,en.y)<10) return e;
+  }
+  return null;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+//  HISTORIAL UNDO / REDO
+//  ---------------------------------------------------------------------------
+//  Antes de CADA cambio destructivo se llama saveState(), que guarda una copia
+//  profunda (clon) del grafo en la pila 'history'. undo() restaura la última y
+//  pasa la actual a 'redoStack'; redo() hace lo inverso. Se limita a
+//  MAX_HISTORY estados para no consumir memoria sin control.
+// ════════════════════════════════════════════════════════════════════════════
+const history=[], redoStack=[];
+const MAX_HISTORY=60;
+
+// Clona el estado completo (vértices, aristas y contador de IDs) por valor,
+// usando serialización JSON para una copia profunda independiente.
+function cloneState(){
+  return{
+    vertices: JSON.parse(JSON.stringify(vertices)),
+    edges:    JSON.parse(JSON.stringify(edges)),
+    _nextId
+  };
+}
+function saveState(){
+  history.push(cloneState());
+  if(history.length>MAX_HISTORY) history.shift();
+  redoStack.length=0;
+}
+function undo(){
+  if(!history.length) return;
+  redoStack.push(cloneState());
+  const st=history.pop();
+  vertices=st.vertices; edges=st.edges; _nextId=st._nextId;
+  draw();
+}
+function redo(){
+  if(!redoStack.length) return;
+  history.push(cloneState());
+  const st=redoStack.pop();
+  vertices=st.vertices; edges=st.edges; _nextId=st._nextId;
+  draw();
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+//  ARRASTRE DE VÉRTICES (solo en modo 'vertex')
+//  ---------------------------------------------------------------------------
+//  Al arrastrar un vértice, sus aristas lo siguen solas porque guardan su ID,
+//  no sus coordenadas. Se usa un UMBRAL (DRAG_THRESHOLD) para distinguir un
+//  clic de un arrastre: por debajo del umbral se trata como clic.
+// ════════════════════════════════════════════════════════════════════════════
+let dragVertex=null;
+let dragOffX=0,dragOffY=0;
+let isDragging=false;
+let dragStartX=0,dragStartY=0;
+const DRAG_THRESHOLD=4;
+
+// mousedown: inicia un posible arrastre. Solo memoriza el objetivo (vértice o
+// arista) y el punto inicial; el arrastre real empieza en mousemove al superar
+// el umbral.
+canvas.addEventListener('mousedown',e=>{
+  const r=canvas.getBoundingClientRect();
+  const x=e.clientX-r.left, y=e.clientY-r.top;
+
+  // ── Drag de vértice (modo vertex) ──
+  if(mode==='vertex'){
+    const v=findVertex(x,y);
+    if(!v) return;
+    dragVertex=v;
+    dragStartX=x; dragStartY=y;
+    dragOffX=x-v.x; dragOffY=y-v.y;
+    isDragging=false;
+    e.preventDefault();
+    return;
+  }
+
+  // ── Drag de arista (modo edgeDrag) ──
+  if(mode==='edgeDrag'){
+    const info=findNearEdge(x,y);
+    if(!info) return;
+    draggingEdge=info.edge;
+    edgeDragStartX=x; edgeDragStartY=y;
+    edgeDragIsDragging=false;
+    edgeDragPreviewCP=null;
+    e.preventDefault();
+  }
+});
+
+// mousemove: maneja tres situaciones según el estado:
+//   (a) arrastrando un vértice  → lo reubica snapeado a la malla,
+//   (b) arrastrando una arista  → calcula el punto de control de su curva,
+//   (c) simple hover            → actualiza el punto resaltado y el cursor.
+canvas.addEventListener('mousemove',e=>{
+  const r=canvas.getBoundingClientRect();
+  const x=e.clientX-r.left, y=e.clientY-r.top;
+
+  // ── Drag de vértice ──
+  if(dragVertex){
+    if(!isDragging){
+      if(Math.hypot(x-dragStartX,y-dragStartY)<DRAG_THRESHOLD) return;
+      saveState();
+      isDragging=true;
+    }
+    const snapped=snapToGrid(x-dragOffX,y-dragOffY);
+    dragVertex.x=snapped.x;
+    dragVertex.y=snapped.y;
+    canvas.style.cursor='grabbing';
+    const c=coordsToLatex(snapped.x,snapped.y);
+    document.getElementById('coordinates').textContent=`X: ${c.x}, Y: ${c.y}`;
+    draw();
+    return;
+  }
+
+  // ── Drag de arista ──
+  if(draggingEdge){
+    if(!edgeDragIsDragging){
+      if(Math.hypot(x-edgeDragStartX,y-edgeDragStartY)<DRAG_THRESHOLD) return;
+      saveState();
+      edgeDragIsDragging=true;
+    }
+    // Snapear el cursor a la grilla — igual que vértices y aristas
+    const snapped=snapToGrid(x,y);
+
+    // Mostrar coordenadas del punto snapeado
+    const cSnap=coordsToLatex(snapped.x,snapped.y);
+    document.getElementById('coordinates').textContent=`X: ${cSnap.x}, Y: ${cSnap.y}`;
+
+    // Calcular el punto de control cuadrático tal que la curva pase
+    // por el punto snapeado en t=0.5:
+    //   B(0.5) = 0.25*A + 0.5*CP + 0.25*B = snapped
+    //   => CP = 2*snapped - 0.5*A - 0.5*B
+    const s=resolveEnd(draggingEdge.startId!=null?draggingEdge.startId:draggingEdge.start);
+    const en=resolveEnd(draggingEdge.endId!=null?draggingEdge.endId:draggingEdge.end);
+    if(s&&en){
+      edgeDragPreviewCP={
+        x: 2*snapped.x - 0.5*s.x - 0.5*en.x,
+        y: 2*snapped.y - 0.5*s.y - 0.5*en.y
+      };
+    }
+    canvas.style.cursor='grabbing';
+    draw();
+    return;
+  }
+
+  // ── Hover normal ──
+  hoveredPoint=snapToGrid(x,y);
+  const c=coordsToLatex(hoveredPoint.x,hoveredPoint.y);
+  document.getElementById('coordinates').textContent=`X: ${c.x}, Y: ${c.y}`;
+
+  if(mode==='vertex'&&findVertex(x,y)){
+    canvas.style.cursor='grab';
+  } else if(mode==='edgeDrag'){
+    hoveredEdgeInfo=findNearEdge(x,y);
+    canvas.style.cursor=hoveredEdgeInfo?'grab':'crosshair';
+  } else {
+    canvas.style.cursor=mode==='delete'?'pointer':'crosshair';
+  }
+  draw();
+});
+
+// justDragged: bandera para que el 'click' que sigue a un arrastre no cree o
+// borre algo por error (un arrastre dispara también un evento click al soltar).
+let justDragged=false;
+
+// mouseup: confirma el arrastre. Para aristas, aplica de forma definitiva el
+// punto de control calculado, dejándolas curvas.
+canvas.addEventListener('mouseup',()=>{
+  // Commit drag de vértice
+  if(dragVertex){
+    if(isDragging) justDragged=true;
+    dragVertex=null;
+    isDragging=false;
+    canvas.style.cursor=mode==='delete'?'pointer':'crosshair';
+  }
+  // Commit drag de arista
+  if(draggingEdge){
+    if(edgeDragIsDragging && edgeDragPreviewCP){
+      // Aplicar el punto de control calculado a la arista
+      draggingEdge.curved=true;
+      draggingEdge.controlPoint={x:edgeDragPreviewCP.x, y:edgeDragPreviewCP.y};
+      justDragged=true;
+    }
+    draggingEdge=null;
+    edgeDragIsDragging=false;
+    edgeDragPreviewCP=null;
+    canvas.style.cursor='crosshair';
+    draw();
+  }
+});
+
+// mouseleave: si el cursor abandona el lienzo, cancela cualquier arrastre en
+// curso y limpia los resaltados.
+canvas.addEventListener('mouseleave',()=>{
+  if(dragVertex){ dragVertex=null; isDragging=false; }
+  if(draggingEdge){
+    draggingEdge=null; edgeDragIsDragging=false; edgeDragPreviewCP=null;
+  }
+  hoveredEdgeInfo=null;
+  hoveredPoint=null; draw();
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+//  CLIC PRINCIPAL: crea/edita elementos según la herramienta activa.
+//   · vertex/vertexNoFill/vertexDashed → crea (o recolorea/reetiqueta) un vértice.
+//   · edge/edgeDashed                  → 2 clics: extremo A, extremo B (recta).
+//   · edgeCurved                       → 3 clics: A, B y el punto de control.
+//   · edgePlanar                       → 2 clics: A, B; la curva se calcula sola.
+//   · delete                           → borra el vértice o arista bajo el cursor.
+// ════════════════════════════════════════════════════════════════════════════
+canvas.addEventListener('click',e=>{
+  if(justDragged){ justDragged=false; return; } // suprimir click post-drag
+  const r=canvas.getBoundingClientRect();
+  const x=e.clientX-r.left, y=e.clientY-r.top;
+  const s=snapToGrid(x,y);
+
+  if(mode==='vertex'||mode==='vertexNoFill'||mode==='vertexDashed'){
+    const type=mode==='vertex'?'normal':mode==='vertexNoFill'?'noFill':'dashed';
+    const label=document.getElementById('vertexLabel').value;
+    const existing=findVertex(s.x,s.y);
+    if(existing){
+      saveState();
+      existing.color=currentColor;
+      if(label!=='') existing.label=label;
+      draw(); return;
+    }
+    if(!vertexExists(s.x,s.y)){
+      saveState();
+      vertices.push({id:newId(),x:s.x,y:s.y,type,label,color:currentColor});
+      draw();
+    }
+  } else if(mode==='edge'||mode==='edgeDashed'){
+    if(!tempEdgeStart){
+      // Guardar el vértice bajo el cursor (si existe) o coordenada libre
+      const v=findVertex(s.x,s.y);
+      tempEdgeStart = v ? {id:v.id, x:v.x, y:v.y} : s;
+    } else {
+      saveState();
+      const v=findVertex(s.x,s.y);
+      const endRef = v ? v.id : s;
+      const startRef = (tempEdgeStart.id!=null) ? tempEdgeStart.id : tempEdgeStart;
+      edges.push({startId:startRef, endId:endRef, type:(mode==='edgeDashed'?'dashed':'normal'), curved:false});
+      tempEdgeStart=null; draw();
+    }
+  } else if(mode==='edgeCurved'){
+    if(!selectedVertex){
+      const v=findVertex(s.x,s.y);
+      selectedVertex = v ? {id:v.id, x:v.x, y:v.y} : s;
+      tempEdgeStart = selectedVertex;
+    } else if(!curvePoint){
+      const v=findVertex(s.x,s.y);
+      curvePoint = v ? {id:v.id, x:v.x, y:v.y} : s;
+    } else {
+      saveState();
+      const startRef = (selectedVertex.id!=null) ? selectedVertex.id : selectedVertex;
+      const endRef   = (curvePoint.id!=null)     ? curvePoint.id     : curvePoint;
+      edges.push({startId:startRef, endId:endRef, type:'normal', curved:true, controlPoint:s});
+      selectedVertex=null; curvePoint=null; tempEdgeStart=null; draw();
+    }
+  } else if(mode==='edgePlanar'){
+    // Dos clics: vértice A → vértice B, luego se calcula la curva automática
+    if(!tempEdgeStart){
+      const v=findVertex(s.x,s.y);
+      tempEdgeStart = v ? {id:v.id, x:v.x, y:v.y} : s;
+    } else {
+      saveState();
+      const vA = tempEdgeStart.id!=null ? vById(tempEdgeStart.id) : tempEdgeStart;
+      const vB = findVertex(s.x,s.y);
+      const startRef = (tempEdgeStart.id!=null) ? tempEdgeStart.id : tempEdgeStart;
+      const endRef   = vB ? vB.id : s;
+      const cp = computePlanarControlPoint(
+        vA || tempEdgeStart,
+        vB || s,
+        startRef, endRef
+      );
+      edges.push({startId:startRef, endId:endRef, type:'normal', curved:true, controlPoint:cp});
+      tempEdgeStart=null; draw();
+    }
+  } else if(mode==='delete'){
+    const v=findVertex(x,y);
+    if(v){
+      saveState();
+      vertices.splice(vertices.indexOf(v),1);
+      edges=edges.filter(ed=>{
+        const sid=ed.startId!=null?ed.startId:null;
+        const eid=ed.endId!=null?ed.endId:null;
+        if(sid===v.id||eid===v.id) return false;
+        const s2=resolveEnd(ed.start); const e2=resolveEnd(ed.end);
+        if(s2&&s2.x===v.x&&s2.y===v.y) return false;
+        if(e2&&e2.x===v.x&&e2.y===v.y) return false;
+        return true;
+      });
+    } else {
+      const ed=findEdge(x,y);
+      if(ed){ saveState(); edges.splice(edges.indexOf(ed),1); }
+    }
+    draw();
+  }
+});
+
+// Doble clic sobre un vértice: abre un prompt para editar su etiqueta.
+canvas.addEventListener('dblclick',e=>{
+  const r=canvas.getBoundingClientRect();
+  const v=findVertex(e.clientX-r.left,e.clientY-r.top);
+  if(v){const n=prompt('Etiqueta:',v.label||'');if(n!==null){saveState();v.label=n;draw();}}
+});
+
+// ══════════════════════════════════════════
+//  ALGORITMO DE CURVA PLANAR AUTOMÁTICA
+//
+//  Dado el segmento A→B, calcula un punto de control cuadrático
+//  que:
+//  1. Desplaza la curva perpendicularmente al segmento A-B
+//  2. Elige el lado (izq/der) y la magnitud del desplazamiento
+//     de modo que la curva se aleje de los vértices que le estorban
+//  3. Si hay aristas paralelas entre los mismos vértices,
+//     las separa incrementando la distancia
+// ══════════════════════════════════════════
+// Recibe los dos vértices (vA, vB) y sus referencias; devuelve el punto de
+// control {x,y} de la Bézier cuadrática que produce una curva "limpia".
+function computePlanarControlPoint(vA, vB, startRef, endRef){
+  const mx=(vA.x+vB.x)/2, my=(vA.y+vB.y)/2;   // punto medio del segmento A-B
+  const dx=vB.x-vA.x,     dy=vB.y-vA.y;
+  const len=Math.hypot(dx,dy)||1;
+  // Vector perpendicular unitario
+  const px=-dy/len, py=dx/len;
+
+  // ── 1. Contar aristas paralelas ya existentes entre A y B ──
+  // para apilarlas si ya hay una curva entre los mismos nodos
+  const parallel = edges.filter(ed=>{
+    const sa=ed.startId===startRef||ed.startId===endRef;
+    const ea=ed.endId===startRef  ||ed.endId===endRef;
+    return sa&&ea&&ed.curved;
+  });
+  // Cada arista paralela ocupa un "slot"; la nueva ocupa el siguiente
+  const slot = parallel.length + 1;
+
+  // ── 2. Base de desplazamiento: proporcional a la longitud del segmento ──
+  const baseDist = Math.max(gridSize * 1.5, len * 0.35);
+  const dist = baseDist * slot;
+
+  // ── 3. Evaluar ambos lados: elegir el que más aleje la curva de vértices ──
+  // Vértices a evitar: todos menos A y B
+  const others = vertices.filter(v=>v.id!==startRef && v.id!==endRef &&
+    (typeof startRef==='object'||(v.x!==vA.x||v.y!==vA.y)) &&
+    (typeof endRef==='object'  ||(v.x!==vB.x||v.y!==vB.y)));
+
+  function candidateCP(side){
+    return { x: mx + px*dist*side, y: my + py*dist*side };
+  }
+
+  // Distancia mínima de un punto de control al conjunto de vértices "obstáculo"
+  function minDistToOthers(cp){
+    if(!others.length) return Infinity;
+    return Math.min(...others.map(v=>Math.hypot(v.x-cp.x,v.y-cp.y)));
+  }
+
+  const cpPos = candidateCP(+1);
+  const cpNeg = candidateCP(-1);
+
+  // Si un lado está claramente más libre, lo usamos
+  const dPos = minDistToOthers(cpPos);
+  const dNeg = minDistToOthers(cpNeg);
+
+  let cp = dPos >= dNeg ? cpPos : cpNeg;
+
+  // ── 4. Si aún hay un vértice muy cerca de la curva, empujar más ──
+  // Simulamos ~10 puntos a lo largo de la curva cuadrática y medimos
+  let pushIter = 0;
+  while(pushIter < 6){
+    const tooClose = others.some(v=>{
+      for(let t=0.1;t<1;t+=0.1){
+        const bx=(1-t)*(1-t)*vA.x + 2*(1-t)*t*cp.x + t*t*vB.x;
+        const by=(1-t)*(1-t)*vA.y + 2*(1-t)*t*cp.y + t*t*vB.y;
+        if(Math.hypot(v.x-bx,v.y-by)<gridSize*0.9) return true;
+      }
+      return false;
+    });
+    if(!tooClose) break;
+    // Alejar el punto de control del segmento
+    const side = (cp === cpPos || (cp.x===cpPos.x&&cp.y===cpPos.y)) ? 1 : -1;
+    const extra = gridSize * (pushIter + 1) * 0.6;
+    cp = { x: mx + px*(dist+extra)*side, y: my + py*(dist+extra)*side };
+    pushIter++;
+  }
+
+  return cp;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+//  GENERAR CÓDIGO LATEX (TikZ)
+//  ---------------------------------------------------------------------------
+//  Produce un entorno tikzpicture equivalente al dibujo:
+//    1) Declara los colores usados con \definecolor (uno por color distinto).
+//    2) Dibuja las aristas con \draw (rectas con "--"; curvas con "controls").
+//    3) Dibuja los vértices: 'normal'/'dashed' como \filldraw circle, 'noFill'
+//       como nodo de texto o coordenada. Las etiquetas se traducen a LaTeX.
+//  Nota: una curva del canvas (Bézier CUADRÁTICA) se convierte a la Bézier
+//  CÚBICA de TikZ mediante elevación de grado EXACTA (ver bloque más abajo).
+// ════════════════════════════════════════════════════════════════════════════
+function generateLatex(){
+  const colorMap={};let ci=0;
+  vertices.forEach(v=>{
+    if((v.type==='normal'||v.type==='dashed')&&v.color){
+      let hex=v.color.trim().replace('#','').toUpperCase();
+      if(hex.length===3)hex=hex.split('').map(c=>c+c).join('');
+      if(!colorMap[hex]){ci++;colorMap[hex]='vcol'+ci;}
+    }
+  });
+  let latex='';
+  Object.keys(colorMap).forEach(hex=>{ latex+=`\\definecolor{${colorMap[hex]}}{HTML}{${hex}}\n`; });
+  latex+='\\begin{tikzpicture}\n';
+
+  edges.forEach(edge=>{
+    const sr=resolveEnd(edge.startId!=null?edge.startId:edge.start);
+    const er=resolveEnd(edge.endId!=null?edge.endId:edge.end);
+    if(!sr||!er) return;
+    const s=coordsToLatex(sr.x,sr.y);
+    const e=coordsToLatex(er.x,er.y);
+    const style=edge.type==='dashed'?'[dashed]':'';
+    if(edge.curved&&edge.controlPoint){
+      // ══════════════════════════════════════════════════════════════
+      //  CONVERSIÓN EXACTA: Bézier cuadrática (canvas) → cúbica (TikZ)
+      //
+      //  El canvas usa Bézier cuadrática con un punto de control CP.
+      //  TikZ usa Bézier cúbica con dos puntos de control (.. controls C1 and C2 ..)
+      //
+      //  Fórmula de elevación de grado (exacta, sin aproximación):
+      //    C1 = A + (2/3)*(CP - A)
+      //    C2 = B + (2/3)*(CP - B)
+      //
+      //  Así la curva dibujada en canvas coincide exactamente con la de TikZ.
+      // ══════════════════════════════════════════════════════════════
+
+      // Convertir A, B y CP a coordenadas TikZ
+      const cA  = coordsToLatex(sr.x, sr.y);
+      const cB  = coordsToLatex(er.x, er.y);
+      const cCP = coordsToLatex(edge.controlPoint.x, edge.controlPoint.y);
+
+      const Ax=parseFloat(cA.x),  Ay=parseFloat(cA.y);
+      const Bx=parseFloat(cB.x),  By=parseFloat(cB.y);
+      const Cx=parseFloat(cCP.x), Cy=parseFloat(cCP.y);
+
+      // Puntos de control cúbicos
+      const C1x = +(Ax + (2/3)*(Cx-Ax)).toFixed(3);
+      const C1y = +(Ay + (2/3)*(Cy-Ay)).toFixed(3);
+      const C2x = +(Bx + (2/3)*(Cx-Bx)).toFixed(3);
+      const C2y = +(By + (2/3)*(Cy-By)).toFixed(3);
+
+      latex+=`  \\draw${style} (${s.x},${s.y}) .. controls (${C1x},${C1y}) and (${C2x},${C2y}) .. (${e.x},${e.y});\n`;
+    } else {
+      latex+=`  \\draw${style} (${s.x},${s.y}) -- (${e.x},${e.y});\n`;
+    }
+  });
+
+  vertices.forEach(v=>{
+    const c=coordsToLatex(v.x,v.y);
+    const raw=v.label||'';
+    const ltx=labelToLatex(raw);
+    const needsMath=raw!==ltx||/[_^\\{]/.test(ltx);
+    const labelTex=raw
+      ?(needsMath?`node{$${ltx}$}`:`node{${ltx}}`)
+      :'';
+    let tikzFill=null;
+    if(v.color&&(v.type==='normal'||v.type==='dashed')){
+      let hex=v.color.trim().replace('#','').toUpperCase();
+      if(hex.length===3)hex=hex.split('').map(ch=>ch+ch).join('');
+      if(colorMap[hex]) tikzFill=colorMap[hex];
+    }
+    if(v.type==='normal'){
+      const fp=tikzFill?`fill=${tikzFill}`:'fill=lightgray';
+      latex+=`  \\filldraw[${fp}] (${c.x},${c.y}) circle (0.4) ${labelTex};\n`;
+    } else if(v.type==='noFill'){
+      if(raw) latex+=`  \\node at (${c.x},${c.y}) {${needsMath?'$'+ltx+'$':ltx}};\n`;
+      else    latex+=`  \\path (${c.x},${c.y}) coordinate;\n`;
+    } else if(v.type==='dashed'){
+      const fp=tikzFill?`fill=${tikzFill}, dashed`:'fill=white, dashed';
+      latex+=`  \\filldraw[${fp}] (${c.x},${c.y}) circle (0.4) ${labelTex};\n`;
+    }
+  });
+
+  latex+='\\end{tikzpicture}';
+  const out=document.getElementById('latexOutput');
+  out.value=latex;
+  out.classList.add('pulse');
+  setTimeout(()=>out.classList.remove('pulse'),250);
+}
+
+// Copia al portapapeles el contenido del cuadro de salida LaTeX.
+function copyLatex(){
+  const ta=document.getElementById('latexOutput');ta.select();document.execCommand('copy');
+}
+// Nombre base para los archivos descargados (cae a 'grafos' si está vacío).
+function getGraphBaseName(){
+  return document.getElementById('graphName').value.trim()||'grafos';
+}
+// Exporta el grafo a JSON (formato NATIVO del editor: version, malla en píxeles,
+// aristas con startId/endId) y lo descarga creando un Blob y un enlace temporal.
+function exportJSON(){
+  const data={version:6,gridWidth,gridHeight,gridSize,vertices,edges};
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  a.download=getGraphBaseName()+'.json';a.click();URL.revokeObjectURL(a.href);
+}
+// ════════════════════════════════════════════════════════════════════════════
+//  IMPORTAR JSON  (con AUTODETECCIÓN de formato)
+//  ---------------------------------------------------------------------------
+//  El editor puede abrir DOS formatos distintos, sin que el usuario lo indique:
+//    A) Nativo del editor: tiene "version"; coordenadas en PÍXELES (Y abajo);
+//       aristas con startId/endId.
+//    B) De la app "Planar": sin "version"; trae "meta"/"layer"; aristas con a/b;
+//       coordenadas en UNIDADES DE MALLA con Y hacia ARRIBA.
+//  Esto es lo que hace COMPATIBLES a ambos editores: cada uno reconoce y traduce
+//  el formato del otro en la frontera (al importar), sin cambiar su lógica interna.
+//  Para el formato Planar se invierte el eje Y, se escala de malla a píxeles y se
+//  descartan las aristas "virtuales" (diagonales de la triangulación automática).
+// ════════════════════════════════════════════════════════════════════════════
+function handleImportJSON(files){
+  const file=files&&files[0];if(!file)return;
+  const reader=new FileReader();
+  reader.onload=()=>{
+    try{
+      const d=JSON.parse(reader.result);
+      if(!Array.isArray(d.vertices)||!Array.isArray(d.edges)){
+        alert('JSON inválido: faltan vertices/edges.');return;
+      }
+
+      // ── Autodetección de formato ──
+      //  A) Editor de Grafos v9 (nativo): tiene "version", aristas con
+      //     startId/endId (o start/end), coordenadas en PÍXELES.
+      //  B) Planar v13: aristas con a/b, "meta", vértices con "layer",
+      //     coordenadas en UNIDADES DE MALLA con eje Y hacia arriba.
+      const looksPlanar =
+        d.version===undefined &&
+        ( d.meta!==undefined ||
+          d.edges.some(e=>e.a!==undefined||e.b!==undefined) ||
+          d.vertices.some(v=>v.layer!==undefined) );
+
+      if(looksPlanar){
+        // ── Planar v13 → Editor: convertir malla → píxeles, invertir Y ──
+        const meta = d.meta||{};
+        const gs   = (typeof meta.gridSize==='number'&&meta.gridSize>0)?meta.gridSize:gridSize;
+        const gW   = (typeof meta.gridW==='number')?meta.gridW:gridWidth;
+        const gH   = (typeof meta.gridH==='number')?meta.gridH:gridHeight;
+        const canvasH = gH*gs;
+
+        gridSize=gs; gridWidth=gW; gridHeight=gH;
+
+        // Vértices: solo posición (x,y). Se descartan color/layer del
+        // algoritmo; se les da el estilo por defecto del editor.
+        vertices=d.vertices.map(v=>({
+          id:    +v.id,
+          x:     (+v.x)*gs,
+          y:     canvasH-(+v.y)*gs,
+          type:  'normal',
+          label: '',
+          color: '#d3d3d3'
+        }));
+
+        // Aristas: a/b → startId/endId. Se OMITEN las aristas "virtuales"
+        // (diagonales de la triangulación automática de Planar), que no
+        // forman parte del grafo dibujado por el usuario.
+        let omitidas=0;
+        edges=[];
+        d.edges.forEach(e=>{
+          if(e.virtual){omitidas++;return;}
+          edges.push({startId:+e.a, endId:+e.b, type:'normal', curved:false});
+        });
+
+        let maxId=0; vertices.forEach(v=>{ if(!v.id) v.id=++maxId; else maxId=Math.max(maxId,v.id); });
+        _nextId=maxId+1;
+
+        // Reflejar la malla importada en los inputs antes de redibujar
+        document.getElementById('gridWidth').value=gridWidth;
+        document.getElementById('gridHeight').value=gridHeight;
+        updateGrid();setMode(mode,document.getElementById('btnVertex'));
+        if(omitidas) console.info(`Importación Planar: ${omitidas} arista(s) virtual(es) omitida(s).`);
+      } else {
+        // ── Editor de Grafos v9 (nativo): comportamiento original ──
+        if(typeof d.gridWidth==='number')  gridWidth=d.gridWidth;
+        if(typeof d.gridHeight==='number') gridHeight=d.gridHeight;
+        if(typeof d.gridSize==='number')   gridSize=d.gridSize;
+        vertices=Array.isArray(d.vertices)?d.vertices:[];
+        edges=Array.isArray(d.edges)?d.edges:[];
+
+        // Asegurar que todos los vértices tengan id
+        let maxId=0;
+        vertices.forEach(v=>{ if(!v.id) v.id=++maxId; else maxId=Math.max(maxId,v.id); });
+        _nextId=maxId+1;
+
+        // Migrar aristas legacy {start:{x,y}, end:{x,y}} → {startId, endId}
+        // buscando el vértice cuyas coordenadas coincidan
+        edges.forEach(ed=>{
+          if(ed.startId==null&&ed.start){
+            const sv=vertices.find(v=>v.x===ed.start.x&&v.y===ed.start.y);
+            ed.startId=sv?sv.id:ed.start;
+          }
+          if(ed.endId==null&&ed.end){
+            const ev=vertices.find(v=>v.x===ed.end.x&&v.y===ed.end.y);
+            ed.endId=ev?ev.id:ed.end;
+          }
+        });
+
+        document.getElementById('gridWidth').value=gridWidth;
+        document.getElementById('gridHeight').value=gridHeight;
+        updateGrid();setMode(mode,document.getElementById('btnVertex'));
+      }
+    }catch(err){alert('JSON inválido.');console.error(err);}
+  };
+  reader.readAsText(file);
+  document.getElementById('importFile').value='';
+}
+// Exporta el dibujo como PNG: pinta el grafo (sin la malla) sobre un canvas
+// temporal con fondo blanco y descarga el resultado como imagen.
+function exportPNG(){
+  const ec=document.createElement('canvas');
+  ec.width=canvas.width;ec.height=canvas.height;
+  const ec2=ec.getContext('2d');
+  ec2.fillStyle='#ffffff';ec2.fillRect(0,0,ec.width,ec.height);
+  edges.forEach(e=>drawEdgeOnContext(ec2,e));
+  vertices.forEach(v=>drawVertexOnContext(ec2,v));
+  const a=document.createElement('a');
+  a.download=getGraphBaseName()+'.png';
+  a.href=ec.toDataURL('image/png');a.click();
+}
+
+// ── Paleta de colores: al hacer clic en un cuadrito, fija currentColor y marca
+//    ese swatch como seleccionado. El IIFE de abajo aplica el color inicial. ──
+document.getElementById('colorPalette').addEventListener('click',e=>{
+  const sw=e.target.closest('.color-swatch');if(!sw)return;
+  const col=sw.getAttribute('data-color');if(!col)return;
+  currentColor=col;
+  document.querySelectorAll('.color-swatch').forEach(el=>el.classList.remove('selected'));
+  sw.classList.add('selected');
+});
+(()=>{
+  const sel=document.querySelector('.color-swatch.selected');
+  if(sel){const c=sel.getAttribute('data-color');if(c)currentColor=c;}
+})();
+
+// ════════════════════════════════════════════════════════════════════════════
+//  ATAJOS DE TECLADO
+//   · Ctrl/Cmd+Z → deshacer ; Ctrl/Cmd+Y o Ctrl+Shift+Z → rehacer.
+//   · Teclas 1–8 y 0 → seleccionan herramienta (ignoradas si se escribe en un
+//     campo de texto, para no interferir con la edición de etiquetas).
+// ════════════════════════════════════════════════════════════════════════════
+document.addEventListener('keydown',ev=>{
+  // Ctrl+Z → undo
+  if((ev.ctrlKey||ev.metaKey) && !ev.shiftKey && ev.key==='z'){ ev.preventDefault(); undo(); return; }
+  // Ctrl+Y o Ctrl+Shift+Z → redo
+  if((ev.ctrlKey||ev.metaKey) && (ev.key==='y' || (ev.shiftKey&&ev.key==='z'))){ ev.preventDefault(); redo(); return; }
+
+  if(ev.ctrlKey||ev.metaKey||ev.altKey)return;
+  const tag=document.activeElement?.tagName?.toLowerCase();
+  if(tag==='input'||tag==='textarea'||document.activeElement?.isContentEditable)return;
+  const map={
+    '1':{mode:'vertex',btn:'btnVertex'},'2':{mode:'edge',btn:'btnEdge'},
+    '3':{mode:'vertexNoFill',btn:'btnVertexNoFill'},'4':{mode:'edgeDashed',btn:'btnEdgeDashed'},
+    '5':{mode:'vertexDashed',btn:'btnVertexDashed'},'6':{mode:'edgeCurved',btn:'btnEdgeCurved'},
+    '7':{mode:'edgePlanar',btn:'btnEdgePlanar'},'8':{mode:'edgeDrag',btn:'btnEdgeDrag'},
+    '0':{mode:'delete',btn:'btnDelete'}
+  };
+  if(map[ev.key]){ev.preventDefault();setMode(map[ev.key].mode,document.getElementById(map[ev.key].btn));}
+});
+
+// Inicialización: dibuja la malla y el lienzo por primera vez al cargar la página.
+updateGrid();
+</script>
+</body>
+</html>
